@@ -64,10 +64,10 @@ class DiscoveryService:
         self._tcp_hosts = self._config.get("tcp_hosts", [])
         self._tcp_ports = self._config.get("tcp_ports", [502])
         self._tcp_probe_slave_ids = self._safe_int_list(
-            self._config.get("tcp_probe_slave_ids", [1]),
-            default=[1],
+            self._config.get("tcp_probe_slave_ids", [1, 255]),
+            default=[1, 255],
             minimum=0,
-            maximum=247,
+            maximum=255,
             limit=8,
         )
         self._tcp_probe_registers = self._safe_int_list(
@@ -968,8 +968,9 @@ class DiscoveryService:
             raise ValueError("Validation is limited to 20 datapoints")
 
         slave_id = int(connection.get("slave_id", 1))
-        if not 1 <= slave_id <= 247:
-            raise ValueError("Slave ID must be between 1 and 247")
+        maximum_unit_id = 255 if protocol == "modbus_tcp" else 247
+        if not 1 <= slave_id <= maximum_unit_id:
+            raise ValueError(f"Unit ID must be between 1 and {maximum_unit_id}")
 
         if protocol == "modbus_tcp":
             targets = self._approved_tcp_targets(

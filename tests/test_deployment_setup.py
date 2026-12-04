@@ -228,7 +228,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         self.assertEqual(service._tcp_scan_timeout_ms, 1500)
         self.assertEqual(service._tcp_scan_workers, 32)
         self.assertEqual(service._tcp_scan_max_seconds, 120)
-        self.assertEqual(service._tcp_probe_slave_ids, [1])
+        self.assertEqual(service._tcp_probe_slave_ids, [1, 255])
         self.assertEqual(service._tcp_probe_registers, [0, 1, 3000])
         self.assertEqual(service._tcp_probe_attempts, 3)
         self.assertEqual(service._tcp_probe_retry_delay_ms, 200)
@@ -598,7 +598,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         result = self.service.validate_modbus(
             {
                 "protocol": "modbus_tcp",
-                "connection": {"host": "192.168.1.50", "port": 502, "slave_id": 1},
+                "connection": {"host": "192.168.1.50", "port": 502, "slave_id": 255},
                 "validation_profile": "site_defined",
                 "mapping_checksum": "map-checksum",
                 "datapoints": [
@@ -623,6 +623,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         self.assertEqual(signal["decoded_value"], 85)
         self.assertFalse(signal["blocking"])
         self.assertIn("normal maximum", signal["warning_message"])
+        client.read_holding_registers.assert_called_with(10, count=1, slave=255)
 
     @patch("pymodbus.client.ModbusTcpClient")
     def test_connection_only_validation_does_not_read_registers(self, client_class):
@@ -632,7 +633,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         result = self.service.validate_modbus(
             {
                 "protocol": "modbus_tcp",
-                "connection": {"host": "192.168.1.50", "port": 502, "slave_id": 1},
+                "connection": {"host": "192.168.1.50", "port": 502, "slave_id": 255},
                 "connection_only": True,
             }
         )
@@ -641,6 +642,16 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         self.assertEqual(result["mode"], "connection")
         client.read_holding_registers.assert_not_called()
         client.close.assert_called_once()
+
+    def test_rtu_rejects_tcp_only_unit_id_255(self):
+        with self.assertRaisesRegex(ValueError, "between 1 and 247"):
+            self.service.validate_modbus(
+                {
+                    "protocol": "modbus_rtu",
+                    "connection": {"serial_port": "/dev/ttyUSB0", "slave_id": 255},
+                    "connection_only": True,
+                }
+            )
 
     def test_deployed_modbus_conversion_applies_multiplier_then_offset(self):
         converter = object.__new__(BytesModbusUplinkConverter)
