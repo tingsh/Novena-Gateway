@@ -1,5 +1,9 @@
 # Novena Gateway — Architecture & Project Guide
 
+## Six-slot commissioning identity read
+
+The `deployment_validate` Modbus RPC accepts a separate, Hub-authored `identity_spec`. For PM5340 it reads FC03 Gateway address 89 (Schneider published register 90) as unsigned 16-bit Product ID and reports whether the observed value equals 15276. A mismatch or unreadable Product ID prevents a successful validation result. Identity is a one-time commissioning check; it is excluded from connector `timeseries` and MQTT telemetry. The Hub supplies at most the entitled selected readings in the validation request and signed connector configuration.
+
 ## What Is Novena Gateway?
 
 **Novena Gateway** is a Python-based IoT gateway designed to run on a Raspberry Pi Compute Module 4 (CM4). It connects to industrial field equipment — PLCs, VFDs, power meters, sensors — via protocol connectors (Modbus, OPC-UA, BACnet, etc.) and streams data to **Novena Hub** (a Django web platform) over MQTT. The cloud provides dashboards, alerts, and remote control.

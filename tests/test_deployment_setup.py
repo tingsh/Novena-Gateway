@@ -643,6 +643,63 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         client.read_holding_registers.assert_not_called()
         client.close.assert_called_once()
 
+    @patch("pymodbus.client.ModbusTcpClient")
+    def test_pm5340_product_id_must_match_before_validation_succeeds(
+        self, client_class
+    ):
+        client = client_class.return_value
+        client.connect.return_value = True
+
+        def response(value):
+            reply = MagicMock()
+            reply.isError.return_value = False
+            reply.registers = [value]
+            reply.bits = None
+            return reply
+
+        params = {
+            "protocol": "modbus_tcp",
+            "connection": {"host": "192.168.1.50", "port": 502, "slave_id": 255},
+            "identity_spec": {
+                "source": "oem_register",
+                "model": "METSEPM5340",
+                "address": 89,
+                "register_number": 90,
+                "function_code": 3,
+                "expected_value": 15276,
+            },
+            "datapoints": [
+                {
+                    "key": "voltage",
+                    "address": 100,
+                    "functionCode": 3,
+                    "objectsCount": 1,
+                    "data_type": "uint16",
+                    "unit": "V",
+                }
+            ],
+        }
+        client.read_holding_registers.side_effect = lambda address, **kwargs: response(
+            15276 if address == 89 else 230
+        )
+        matched = self.service.validate_modbus(params)
+        self.assertEqual(matched["status"], "success")
+        self.assertEqual(matched["identity"]["observed_value"], 15276)
+        client.read_holding_registers.side_effect = lambda address, **kwargs: response(
+            1234 if address == 89 else 230
+        )
+        mismatched = self.service.validate_modbus(params)
+        self.assertNotEqual(mismatched["status"], "success")
+        self.assertEqual(mismatched["identity"]["status"], "mismatch")
+        client.read_holding_registers.side_effect = lambda address, **kwargs: (
+            (_ for _ in ()).throw(TimeoutError("no Product ID response"))
+            if address == 89
+            else response(230)
+        )
+        timed_out = self.service.validate_modbus(params)
+        self.assertNotEqual(timed_out["status"], "success")
+        self.assertEqual(timed_out["identity"]["status"], "failed")
+
     def test_rtu_rejects_tcp_only_unit_id_255(self):
         with self.assertRaisesRegex(ValueError, "between 1 and 247"):
             self.service.validate_modbus(

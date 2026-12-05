@@ -960,6 +960,7 @@ class DiscoveryService:
         connection_only = bool(params.get("connection_only"))
         validation_profile = str(params.get("validation_profile") or "fixed")
         mapping_checksum = str(params.get("mapping_checksum") or "")
+        identity_spec = params.get("identity_spec") or {}
         if protocol not in {"modbus_tcp", "modbus_rtu"}:
             raise ValueError("Only Modbus TCP and Modbus RTU validation are supported")
         if not connection_only and (not isinstance(datapoints, list) or not datapoints):
@@ -979,7 +980,9 @@ class DiscoveryService:
             host, port = targets[0]
             from pymodbus.client import ModbusTcpClient
 
-            client = ModbusTcpClient(host, port=port, timeout=min(float(connection.get("timeout", 3)), 10))
+            client = ModbusTcpClient(
+                host, port=port, timeout=min(float(connection.get("timeout", 3)), 10)
+            )
         else:
             port = str(connection.get("serial_port") or "")
             if port not in self._enumerate_serial_ports():
@@ -996,6 +999,7 @@ class DiscoveryService:
             )
 
         results = []
+        identity_result = {}
         try:
             if not client.connect():
                 raise ConnectionError("The Gateway could not connect to this equipment")
@@ -1007,22 +1011,71 @@ class DiscoveryService:
                     "signals": [],
                     "retryable": True,
                 }
+            if identity_spec.get("source") == "oem_register":
+                identity_address = int(identity_spec.get("address", -1))
+                identity_expected = int(identity_spec.get("expected_value"))
+                if (
+                    not 0 <= identity_address <= 65535
+                    or int(identity_spec.get("function_code", 3)) != 3
+                ):
+                    raise ValueError("Unsupported OEM identity read")
+                try:
+                    identity_response = client.read_holding_registers(
+                        identity_address, count=1, slave=slave_id
+                    )
+                    if (
+                        not identity_response
+                        or identity_response.isError()
+                        or not identity_response.registers
+                    ):
+                        raise ValueError("Product ID was not readable")
+                    observed = int(identity_response.registers[0])
+                    identity_result = {
+                        "source": "oem_register",
+                        "model": str(identity_spec.get("model") or ""),
+                        "address": identity_address,
+                        "register_number": identity_spec.get("register_number"),
+                        "expected_value": identity_expected,
+                        "observed_value": observed,
+                        "status": "matched"
+                        if observed == identity_expected
+                        else "mismatch",
+                    }
+                except Exception as exc:
+                    identity_result = {
+                        "source": "oem_register",
+                        "model": str(identity_spec.get("model") or ""),
+                        "address": identity_address,
+                        "expected_value": identity_expected,
+                        "status": "failed",
+                        "error_message": str(exc),
+                    }
             for datapoint in datapoints:
                 address = int(datapoint.get("address", 0))
                 count = int(datapoint.get("objectsCount", 1))
                 function_code = int(datapoint.get("functionCode", 3))
                 if not 0 <= address <= 65535 or not 1 <= count <= 4:
-                    raise ValueError("Datapoint address or register count is outside the safe validation range")
+                    raise ValueError(
+                        "Datapoint address or register count is outside the safe validation range"
+                    )
                 if function_code == 4:
-                    response = client.read_input_registers(address, count=count, slave=slave_id)
+                    response = client.read_input_registers(
+                        address, count=count, slave=slave_id
+                    )
                 elif function_code == 3:
-                    response = client.read_holding_registers(address, count=count, slave=slave_id)
+                    response = client.read_holding_registers(
+                        address, count=count, slave=slave_id
+                    )
                 elif function_code == 2:
-                    response = client.read_discrete_inputs(address, count=count, slave=slave_id)
+                    response = client.read_discrete_inputs(
+                        address, count=count, slave=slave_id
+                    )
                 elif function_code == 1:
                     response = client.read_coils(address, count=count, slave=slave_id)
                 else:
-                    raise ValueError("Validation supports read-only Modbus function codes 1, 2, 3, and 4")
+                    raise ValueError(
+                        "Validation supports read-only Modbus function codes 1, 2, 3, and 4"
+                    )
                 if not response or response.isError():
                     results.append(
                         {
@@ -1035,7 +1088,11 @@ class DiscoveryService:
                         }
                     )
                     continue
-                value = getattr(response, "registers", None) or getattr(response, "bits", None) or []
+                value = (
+                    getattr(response, "registers", None)
+                    or getattr(response, "bits", None)
+                    or []
+                )
                 try:
                     decoded = self._decode_validation_value(
                         value[:count],
@@ -1077,7 +1134,11 @@ class DiscoveryService:
                         }
                     )
                     continue
-                signal_status = "failed" if blocking else ("warning" if warning_message else "success")
+                signal_status = (
+                    "failed"
+                    if blocking
+                    else ("warning" if warning_message else "success")
+                )
                 results.append(
                     {
                         "key": datapoint.get("key", f"register_{address}"),
@@ -1096,11 +1157,17 @@ class DiscoveryService:
         finally:
             client.close()
 
-        readable = [item for item in results if item["status"] in {"success", "warning"}]
+        readable = [
+            item for item in results if item["status"] in {"success", "warning"}
+        ]
         warnings = [item for item in results if item["status"] == "warning"]
         return {
-            "status": "success" if len(readable) == len(results) else ("partial" if readable else "failed"),
+            "status": "success"
+            if len(readable) == len(results)
+            and identity_result.get("status", "matched") == "matched"
+            else ("partial" if readable else "failed"),
             "mode": "datapoints",
+            "identity": identity_result,
             "mapping_checksum": mapping_checksum,
             "message": (
                 f"All {len(results)} selected signals were read; {len(warnings)} need review."
