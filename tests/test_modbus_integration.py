@@ -152,7 +152,7 @@ class TestModbusIntegration(unittest.TestCase):
         self.assertAlmostEqual(payload["values"]["current"], 12.5, places=1)
 
         print("\n[SUCCESS] Integration test passed!")
-        print(f"   Modbus simulator -> ConvertedData -> Novena payload")
+        print("   Modbus simulator -> ConvertedData -> Novena payload")
         print(f"   Payload: {payload}")
 
     def test_discovery_probe_uses_pinned_pymodbus_api(self):
@@ -165,14 +165,15 @@ class TestModbusIntegration(unittest.TestCase):
 
         from pymodbus.client import ModbusTcpClient
 
-        device = service._probe_tcp_target(
+        devices = service._probe_tcp_target(
             ModbusTcpClient,
             self.SERVER_HOST,
             self.SERVER_PORT,
             0.5,
         )
 
-        self.assertIsNotNone(device)
+        self.assertEqual(len(devices), 1)
+        device = devices[0]
         self.assertEqual(device["interface"], f"{self.SERVER_HOST}:{self.SERVER_PORT}")
         self.assertEqual(device["connection"], "modbus_tcp")
 

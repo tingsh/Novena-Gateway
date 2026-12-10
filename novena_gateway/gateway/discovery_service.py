@@ -25,17 +25,6 @@ from typing import Optional
 
 log = logging.getLogger("novena_gateway.discovery")
 
-# Known vendor identification registers
-VENDOR_ID_REGISTERS = {
-    "eastron": {
-        "address": 64515, "count": 1, "fc": 3,
-        "models": {0x0089: "SDM630", 0x0001: "SDM120", 0x0070: "SDM72D"},
-    },
-    "abb": {"address": 1, "count": 1, "fc": 3},
-    "schneider": {"address": 29, "count": 1, "fc": 3},
-}
-
-
 class DiscoveryService:
     """
     Scans physical interfaces for connected Modbus devices
@@ -51,7 +40,7 @@ class DiscoveryService:
         self._enabled = self._config.get("enabled", False)
         self._scan_on_boot = self._config.get("scan_on_boot", False)
         self._scan_interval_seconds = self._config.get("scan_interval_seconds", 0)
-        self._rtu_slave_range = self._config.get("rtu_slave_range", [1, 32])
+        self._rtu_slave_range = self._config.get("rtu_slave_range", [1, 247])
         self._rtu_baud_rates = self._config.get("rtu_baud_rates", [9600, 19200])
         # Broad subnet scanning is opt-in and never enabled by a Hub request.
         self._tcp_subnet_scan = self._config.get("tcp_subnet_scan", False)
@@ -70,6 +59,10 @@ class DiscoveryService:
             maximum=255,
             limit=8,
         )
+        # The short list is probed first; a guided scan then checks the remaining
+        # legal read-only TCP Unit IDs. No vendor-specific address table is needed.
+        self._tcp_probe_all_unit_ids = self._config.get("tcp_probe_all_unit_ids", True)
+        self._tcp_unit_timeout_s = min(1.0, max(0.1, float(self._config.get("tcp_unit_timeout_s", 0.3))))
         self._tcp_probe_registers = self._safe_int_list(
             self._config.get("tcp_probe_registers", [0, 1, 3000]),
             default=[0, 1, 3000],
@@ -315,11 +308,11 @@ class DiscoveryService:
                     total_targets,
                 )
 
-            skipped_targets = [target for target in approved_targets if target in configured_tcp]
-            approved_targets = [target for target in approved_targets if target not in configured_tcp]
-            for host, port in skipped_targets:
-                skipped.append({"interface": f"{host}:{port}", "reason": "already_configured"})
-                completed_targets += 1
+            # A TCP-to-RTU bridge can have more than one Unit ID at the same
+            # endpoint. Scan it again and omit only the units already deployed.
+            for host, port, unit_id in sorted(configured_tcp):
+                if (host, port) in approved_targets:
+                    skipped.append({"interface": f"{host}:{port}", "slave_id": unit_id, "reason": "already_configured"})
             if approved_targets or (scan_type != "guided" and self._tcp_subnet_scan):
                 if not network_interfaces:
                     interfaces.append(
@@ -354,6 +347,7 @@ class DiscoveryService:
                     tcp_devices = self._scan_tcp_network(
                         approved_targets=approved_targets,
                         progress_callback=publish_tcp_progress,
+                        configured_units=configured_tcp,
                     )
                     discovered_devices.extend(tcp_devices)
                     completed_targets += tcp_progress_completed
@@ -457,7 +451,7 @@ class DiscoveryService:
             try:
                 client = ModbusSerialClient(
                     port=port, baudrate=baud_rate,
-                    timeout=0.3, stopbits=1, bytesize=8, parity="N",
+                    timeout=0.3, retries=0, stopbits=1, bytesize=8, parity="N",
                 )
                 if not client.connect():
                     continue
@@ -469,7 +463,7 @@ class DiscoveryService:
                         result = client.read_holding_registers(0, count=1, slave=slave_id)
                         # A syntactically valid Modbus exception still proves that a
                         # Modbus slave is present at this address.
-                        if result:
+                        if result is not None and getattr(result, "exception_code", None) not in {10, 11}:
                             ident = self._identify_device_rtu(client, slave_id)
                             device = {
                                 "interface": port,
@@ -494,7 +488,7 @@ class DiscoveryService:
 
     # ─── TCP scanning ─────────────────────────────────────────────────
 
-    def _scan_tcp_network(self, approved_targets=None, progress_callback=None) -> list:
+    def _scan_tcp_network(self, approved_targets=None, progress_callback=None, configured_units=None) -> list:
         """Scan configured or explicitly approved Modbus TCP targets."""
         try:
             from pymodbus.client import ModbusTcpClient
@@ -511,6 +505,7 @@ class DiscoveryService:
 
         targets = list(dict.fromkeys((ip, int(port)) for ip, port in targets))
         completed = 0
+        checked = 0
         open_targets = []
         deadline = time() + self._tcp_scan_max_seconds
         pool = ThreadPoolExecutor(max_workers=self._tcp_scan_workers, thread_name_prefix="DiscoveryTCP")
@@ -529,7 +524,7 @@ class DiscoveryService:
                     log.warning(
                         "TCP discovery timed out after %ds (%d/%d targets checked)",
                         self._tcp_scan_max_seconds,
-                        completed,
+                        checked,
                         len(targets),
                     )
                     break
@@ -541,7 +536,7 @@ class DiscoveryService:
                 if not done:
                     continue
                 for future in done:
-                    completed += 1
+                    checked += 1
                     ip, port = futures[future]
                     try:
                         reachable = future.result(timeout=0)
@@ -550,6 +545,8 @@ class DiscoveryService:
                         reachable = False
                     if reachable:
                         open_targets.append((ip, port))
+                    else:
+                        completed += 1
                     if progress_callback:
                         progress_callback(list(devices), completed, len(targets))
         finally:
@@ -560,18 +557,36 @@ class DiscoveryService:
 
         if open_targets and not self._cancelled:
             log.info("TCP discovery found %d open candidate endpoint(s).", len(open_targets))
-        for ip, port in open_targets:
-            if self._cancelled:
-                break
-            try:
-                device = self._probe_tcp_target(ModbusTcpClient, ip, port, timeout_s)
-            except Exception as exc:
-                log.debug("TCP discovery probe failed for %s:%s: %s", ip, port, exc)
-                device = None
-            if device:
-                devices.append(device)
-                if progress_callback:
-                    progress_callback(list(devices), completed, len(targets))
+        probe_pool = ThreadPoolExecutor(max_workers=min(8, self._tcp_scan_workers), thread_name_prefix="DiscoveryUnit")
+        try:
+            probes = {
+                probe_pool.submit(
+                    self._probe_tcp_target, ModbusTcpClient, ip, port, timeout_s,
+                    configured_units=configured_units or set(), deadline=deadline,
+                ): (ip, port)
+                for ip, port in open_targets
+            }
+            pending = set(probes)
+            while pending and not self._cancelled:
+                remaining = deadline - time()
+                if remaining <= 0:
+                    self._last_tcp_scan_timed_out = True
+                    break
+                done, pending = wait(pending, timeout=min(1.0, remaining), return_when=FIRST_COMPLETED)
+                for future in done:
+                    ip, port = probes[future]
+                    try:
+                        devices.extend(future.result(timeout=0))
+                    except Exception as exc:
+                        log.debug("TCP discovery probe failed for %s:%s: %s", ip, port, exc)
+                    completed += 1
+                    if progress_callback:
+                        progress_callback(list(devices), completed, len(targets))
+        finally:
+            for future in probes:
+                if not future.done():
+                    future.cancel()
+            probe_pool.shutdown(wait=False, cancel_futures=True)
 
         return devices
 
@@ -776,18 +791,18 @@ class DiscoveryService:
             master = (connector.get("config") or {}).get("master") or {}
             for slave in master.get("slaves") or []:
                 if str(slave.get("type") or "").lower() == "tcp" and slave.get("host"):
-                    tcp.add((str(slave["host"]), int(slave.get("port", 502))))
+                    tcp.add((str(slave["host"]), int(slave.get("port", 502)), int(slave.get("unitId", 1))))
                 elif slave.get("port"):
                     serial.add(str(slave["port"]))
         return tcp, serial
 
-    def _probe_tcp_target(self, client_class, ip: str, port: int, timeout_s: float) -> Optional[dict]:
-        """Enrich a reachable TCP endpoint with optional Modbus identity evidence.
+    def _probe_tcp_target(
+        self, client_class, ip: str, port: int, timeout_s: float, *, configured_units=None, deadline=None
+    ) -> list[dict]:
+        """Find responsive Unit IDs at one endpoint without guessing a vendor.
 
-        Raw TCP reachability is sufficient for discovery. Unit IDs and register
-        maps vary by installation, so failed best-effort reads must not remove an
-        endpoint from the discovery report. Exact protocol reads are performed by
-        ``validate_modbus`` after the customer selects a template and connection.
+        An RTU bridge shares one TCP address among several devices. A reachable
+        endpoint is retained even when no safe read returns a Modbus response.
         """
         endpoint = {
             "interface": f"{ip}:{port}",
@@ -799,13 +814,27 @@ class DiscoveryService:
             "protocol_verified": False,
             "probe": {"status": "tcp_reachable"},
         }
+        preferred = self._tcp_probe_slave_ids
+        unit_ids = list(dict.fromkeys(preferred + (
+            [unit for unit in range(1, 248) if unit not in preferred]
+            if self._tcp_probe_all_unit_ids else []
+        )))
+        found = []
+        fingerprints = []
         for attempt in range(1, self._tcp_probe_attempts + 1):
             client = None
             try:
-                client = client_class(ip, port=port, timeout=max(timeout_s, 1))
+                client = client_class(ip, port=port, timeout=min(timeout_s, self._tcp_unit_timeout_s), retries=0)
                 if client.connect():
-                    for slave_id in self._tcp_probe_slave_ids:
-                        for address in self._tcp_probe_registers:
+                    for slave_id in unit_ids:
+                        if self._cancelled or (deadline is not None and time() >= deadline):
+                            self._last_tcp_scan_timed_out = not self._cancelled
+                            break
+                        # One safe read per additional address keeps a full
+                        # bridge sweep bounded. The preferred IDs retain the
+                        # wider probe used by older direct TCP equipment.
+                        addresses = self._tcp_probe_registers if slave_id in preferred else [0]
+                        for address in addresses:
                             try:
                                 result = client.read_holding_registers(address, count=1, slave=slave_id)
                             except Exception as exc:
@@ -823,7 +852,7 @@ class DiscoveryService:
                             # A syntactically valid Modbus exception still proves that a
                             # Modbus slave is present. Do not rely on response truthiness:
                             # pymodbus exception responses may evaluate false.
-                            if result is not None:
+                            if result is not None and getattr(result, "exception_code", None) not in {10, 11}:
                                 ident = self._identify_device_tcp(client, slave_id)
                                 device = {
                                     **endpoint,
@@ -831,7 +860,7 @@ class DiscoveryService:
                                     "signature": ident.get("signature", "Unknown Modbus Device"),
                                     "identification": ident if ident.get("vendor") else None,
                                     "protocol_verified": True,
-                                    "registers_found": self._count_registers(client, slave_id),
+                                    "registers_found": 0,
                                     "probe": {
                                         "status": "modbus_response",
                                         "register": address,
@@ -839,8 +868,20 @@ class DiscoveryService:
                                         "attempt": attempt,
                                     },
                                 }
-                                log.info("Found TCP device: %s at %s:%s", device["signature"], ip, port)
-                                return device
+                                fingerprint = (
+                                    type(result).__name__, getattr(result, "exception_code", None),
+                                    tuple(getattr(result, "registers", []) or []),
+                                    ident.get("vendor"), ident.get("model"),
+                                )
+                                fingerprints.append(fingerprint)
+                                found.append(device)
+                                log.info("Found TCP unit %d at %s:%s", slave_id, ip, port)
+                                break
+                        # Some direct TCP devices answer every Unit ID. Do not
+                        # invent hundreds of downstream devices in that case.
+                        if len(found) >= 8 and len(set(fingerprints[-8:])) == 1:
+                            return [{**endpoint, "probe": {"status": "unit_id_ambiguous"}}]
+                    break
                 elif attempt == self._tcp_probe_attempts:
                     log.info("TCP candidate %s:%s did not accept a Modbus client connection.", ip, port)
             except (socket.timeout, ConnectionRefusedError, OSError) as exc:
@@ -871,12 +912,17 @@ class DiscoveryService:
                         pass
             if attempt < self._tcp_probe_attempts and self._tcp_probe_retry_delay_ms > 0:
                 sleep(self._tcp_probe_retry_delay_ms / 1000.0)
+        if found:
+            return [
+                device for device in found
+                if (ip, port, device["slave_id"]) not in (configured_units or set())
+            ]
         log.info(
             "Found reachable TCP endpoint at %s:%s; unit ID and register map require validation.",
             ip,
             port,
         )
-        return endpoint
+        return [endpoint]
 
     # ─── Device identification ────────────────────────────────────────
 
@@ -890,12 +936,11 @@ class DiscoveryService:
 
     def _identify_device(self, client, slave_id: int) -> dict:
         """
-        Attempt to identify a Modbus device via multiple methods:
-        1. Modbus Device Identification (FC 43, MEI type 14)
-        2. Vendor-specific ID registers
-        3. Register count probing
+        Read the standard Modbus device-identification object when supported.
+
+        This is optional discovery evidence. Vendor-specific model checks and
+        register maps belong to Hub templates and live validation.
         """
-        # Method 1: FC43 MEI device identification
         try:
             # pymodbus 3.x exposes this on the client. The old mei_message
             # import disappeared before the versions used by our Gateway.
@@ -914,26 +959,6 @@ class DiscoveryService:
                     }
         except Exception:
             pass
-
-        # Method 2: Vendor-specific ID registers
-        for vendor_name, reg_info in VENDOR_ID_REGISTERS.items():
-            try:
-                result = client.read_holding_registers(
-                    reg_info["address"], count=reg_info["count"], slave=slave_id
-                )
-                if result and not result.isError():
-                    raw_val = result.registers[0]
-                    models = reg_info.get("models", {})
-                    model = models.get(raw_val, None)
-                    if model:
-                        return {
-                            "vendor": vendor_name.capitalize(),
-                            "model": model,
-                            "signature": f"{vendor_name.capitalize()} {model}",
-                            "raw_id": hex(raw_val),
-                        }
-            except Exception:
-                pass
 
         return {"vendor": None, "model": None, "signature": "Unknown Modbus Device"}
 

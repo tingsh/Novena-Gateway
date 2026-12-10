@@ -61,9 +61,23 @@ An attached-interface scan enumerates native UART and USB serial adapters for bo
 Modbus RTU probing. It also scans TCP port 502 across no more than the directly
 attached private `/24` window for each eligible physical IPv4 interface. Loopback,
 container/virtual, public, link-local, and cellular WAN interfaces are excluded, and
-a subnet smaller than `/24` is not expanded. Configured TCP endpoints and configured
-serial interfaces are reported as skipped so discovery cannot interrupt connector
-health checks or telemetry polling. Generic USB and CAN interfaces are inventoried,
+a subnet smaller than `/24` is not expanded. A reachable Modbus TCP endpoint is probed
+for Unit IDs 1–247 and 255 using read-only requests. This includes TCP-to-RTU bridges:
+several responding Unit IDs at one IP address and port are reported as separate
+candidates. The Gateway skips only already configured TCP Unit IDs, so a later scan
+can find another device behind the same bridge. Probes are time bounded; a timeout
+is reported as incomplete discovery rather than proof that no other device exists.
+If an endpoint answers identically for many Unit IDs, the report marks its Unit ID
+ambiguous instead of presenting hundreds of presumed devices. Hub must validate the
+selected model and exact reading map before deployment. The Gateway reads standard
+Modbus device-identification objects when supported; it does not use vendor-specific
+register guesses to claim an exact model.
+
+Direct Modbus RTU discovery scans Unit IDs 1–247 on available serial interfaces at
+the configured baud rates (9600 and 19200 baud, 8N1 by default). A configured serial
+interface is still skipped because a second serial client could interfere with live
+polling. Other serial profiles or adding a device to an already active direct RTU bus
+need a coordinated commissioning procedure. Generic USB and CAN interfaces are inventoried,
 but protocol-specific automatic identification is not supported in this version.
 
 Reports use `v1/gateway/{serial}/attributes` and include schema version, `scan_id`,

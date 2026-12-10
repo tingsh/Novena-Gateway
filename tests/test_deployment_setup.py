@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socketserver
 import struct
 import tempfile
 import threading
@@ -249,6 +250,16 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         self.assertEqual(identity["model"], "NCH-200")
         client.read_device_information.assert_called_once_with(read_code=0x01, slave=1)
 
+    def test_discovery_does_not_guess_vendor_from_private_registers(self):
+        client = MagicMock()
+        client.read_device_information.side_effect = TimeoutError("unsupported")
+        service = DiscoveryService(gateway=MagicMock(), publisher=MagicMock(), serial_number="NF-GUIDED")
+
+        identity = service._identify_device_tcp(client, 7)
+
+        self.assertEqual(identity["signature"], "Unknown Modbus Device")
+        client.read_holding_registers.assert_not_called()
+
     def test_tcp_probe_uses_single_protocol_connection_without_raw_socket_precheck(self):
         response = MagicMock()
         response.isError.return_value = False
@@ -259,7 +270,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
             gateway=MagicMock(_config={"connectors": []}),
             publisher=MagicMock(),
             serial_number="NF-GUIDED",
-            config={"enabled": True},
+            config={"enabled": True, "tcp_probe_slave_ids": [1], "tcp_probe_all_unit_ids": False},
         )
 
         with patch(
@@ -268,7 +279,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         ), patch.object(service, "_identify_device_tcp", return_value={"signature": "Test Modbus"}), patch.object(
             service, "_count_registers", return_value=1
         ):
-            device = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5)
+            device = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5)[0]
 
         self.assertEqual(device["interface"], "10.0.0.20:502")
         self.assertTrue(device["protocol_verified"])
@@ -282,7 +293,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
             gateway=MagicMock(_config={"connectors": []}),
             publisher=MagicMock(),
             serial_number="NF-GUIDED",
-            config={"enabled": True, "tcp_probe_attempts": 1},
+            config={"enabled": True, "tcp_probe_attempts": 1, "tcp_probe_all_unit_ids": False},
         )
 
         device = service._probe_tcp_target(
@@ -290,7 +301,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
             "10.0.0.20",
             1502,
             1.5,
-        )
+        )[0]
 
         self.assertEqual(device["interface"], "10.0.0.20:1502")
         self.assertEqual(device["host"], "10.0.0.20")
@@ -316,13 +327,13 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
             gateway=MagicMock(_config={"connectors": []}),
             publisher=MagicMock(),
             serial_number="NF-GUIDED",
-            config={"enabled": True},
+            config={"enabled": True, "tcp_probe_slave_ids": [1], "tcp_probe_all_unit_ids": False},
         )
 
         with patch.object(service, "_identify_device_tcp", return_value={"signature": "Exception Modbus"}), patch.object(
             service, "_count_registers", return_value=0
         ):
-            device = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5)
+            device = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5)[0]
 
         self.assertEqual(device["signature"], "Exception Modbus")
         self.assertEqual(device["probe"]["register"], 3000)
@@ -344,6 +355,8 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
                 "enabled": True,
                 "tcp_probe_attempts": 2,
                 "tcp_probe_retry_delay_ms": 0,
+                "tcp_probe_slave_ids": [1],
+                "tcp_probe_all_unit_ids": False,
             },
         )
 
@@ -355,10 +368,127 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
                 "10.0.0.20",
                 502,
                 1.5,
-            )
+            )[0]
 
         self.assertEqual(device["interface"], "10.0.0.20:502")
         self.assertEqual(device["probe"]["attempt"], 2)
+
+    def test_tcp_bridge_discovers_several_units_and_omits_only_configured_unit(self):
+        response = MagicMock()
+        response.exception_code = 2  # legal Modbus reply: register 0 is absent
+        response.registers = []
+        response.isError.return_value = True
+        client = MagicMock()
+        client.connect.return_value = True
+        client.read_holding_registers.side_effect = (
+            lambda _address, *, count, slave: response if slave in {2, 7, 255} else None
+        )
+        service = DiscoveryService(
+            gateway=MagicMock(_config={"connectors": []}),
+            publisher=MagicMock(), serial_number="NF-BRIDGE",
+            config={"enabled": True, "tcp_probe_attempts": 1},
+        )
+
+        with patch.object(service, "_identify_device_tcp", return_value={"signature": "Unknown Modbus Device"}):
+            devices = service._probe_tcp_target(
+                lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5,
+                configured_units={("10.0.0.20", 502, 2)},
+            )
+
+        self.assertEqual([device["slave_id"] for device in devices], [255, 7])
+        self.assertTrue(all(device["protocol_verified"] for device in devices))
+        self.assertIn(247, [call.kwargs["slave"] for call in client.read_holding_registers.call_args_list])
+
+    def test_tcp_bridge_scan_uses_real_modbus_framing_for_five_units(self):
+        class BridgeHandler(socketserver.BaseRequestHandler):
+            def handle(self):
+                def receive(count):
+                    data = b""
+                    while len(data) < count:
+                        chunk = self.request.recv(count - len(data))
+                        if not chunk:
+                            return b""
+                        data += chunk
+                    return data
+
+                while header := receive(7):
+                    transaction, protocol, length, unit = struct.unpack(">HHHB", header)
+                    request_pdu = receive(length - 1)
+                    if not request_pdu:
+                        return
+                    function = request_pdu[0]
+                    code = 2 if unit in {2, 7, 12, 31, 255} else 11
+                    response_pdu = bytes((function | 0x80, code))
+                    response = struct.pack(">HHHB", transaction, protocol, len(response_pdu) + 1, unit)
+                    self.request.sendall(response + response_pdu)
+
+        class BridgeServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        service = DiscoveryService(
+            gateway=MagicMock(_config={"connectors": []}),
+            publisher=MagicMock(), serial_number="NF-BRIDGE",
+            config={"enabled": True, "tcp_probe_attempts": 1},
+        )
+        with BridgeServer(("127.0.0.1", 0), BridgeHandler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                from pymodbus.client import ModbusTcpClient
+
+                found = service._probe_tcp_target(
+                    ModbusTcpClient, "127.0.0.1", server.server_address[1], 0.3,
+                )
+            finally:
+                server.shutdown()
+                worker.join(timeout=2)
+
+        self.assertEqual({device["slave_id"] for device in found}, {2, 7, 12, 31, 255})
+
+    def test_direct_rtu_scan_finds_multiple_units_on_one_serial_port(self):
+        response = MagicMock()
+        response.exception_code = 2
+        response.isError.return_value = True
+        client = MagicMock()
+        client.connect.return_value = True
+        client.read_holding_registers.side_effect = (
+            lambda _address, *, count, slave: response if slave in {2, 4} else None
+        )
+        service = DiscoveryService(
+            gateway=MagicMock(_config={"connectors": []}),
+            publisher=MagicMock(), serial_number="NF-RTU",
+            config={"enabled": True, "rtu_slave_range": [1, 5], "rtu_baud_rates": [9600]},
+        )
+
+        with patch("pymodbus.client.ModbusSerialClient", return_value=client), patch.object(
+            service, "_identify_device_rtu", return_value={"signature": "Unknown Modbus Device"}
+        ), patch.object(service, "_count_registers", return_value=0):
+            found = service._scan_rtu_interface("/dev/ttyUSB0")
+
+        self.assertEqual([device["slave_id"] for device in found], [2, 4])
+        self.assertTrue(all(device["connection"] == "modbus_rtu" for device in found))
+
+    def test_unit_id_insensitive_tcp_endpoint_is_not_reported_as_many_devices(self):
+        response = MagicMock()
+        response.exception_code = 2
+        response.registers = []
+        response.isError.return_value = True
+        client = MagicMock()
+        client.connect.return_value = True
+        client.read_holding_registers.return_value = response
+        service = DiscoveryService(
+            gateway=MagicMock(_config={"connectors": []}),
+            publisher=MagicMock(), serial_number="NF-DIRECT",
+            config={"enabled": True, "tcp_probe_attempts": 1},
+        )
+
+        with patch.object(service, "_identify_device_tcp", return_value={"signature": "Unknown Modbus Device"}):
+            devices = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 1.5)
+
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["probe"]["status"], "unit_id_ambiguous")
+        self.assertNotIn("slave_id", devices[0])
 
     @patch.object(DiscoveryService, "_configured_tcp_targets", return_value=[("10.0.0.20", 502)])
     def test_tcp_scan_deadline_returns_when_reachability_worker_stalls(self, _targets):
@@ -403,7 +533,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
             return ip == "10.0.0.20"
 
         with patch.object(service, "_tcp_endpoint_reachable", side_effect=reachable), patch.object(
-            service, "_probe_tcp_target", return_value=device
+            service, "_probe_tcp_target", return_value=[device]
         ) as probe:
             devices = service._scan_tcp_network(
                 approved_targets=[("10.0.0.19", 502), ("10.0.0.20", 502), ("10.0.0.21", 502)]
@@ -472,7 +602,7 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
     @patch.object(DiscoveryService, "_targets_for_network_interfaces")
     @patch.object(DiscoveryService, "_enumerate_private_network_interfaces")
     @patch.object(DiscoveryService, "_scan_tcp_network", return_value=[])
-    def test_configured_tcp_endpoint_is_skipped_without_polling(
+    def test_configured_tcp_unit_does_not_hide_other_units_on_same_endpoint(
         self, scan_tcp, enumerate_network, network_targets, _serial, _inventory
     ):
         service = DiscoveryService(
@@ -500,8 +630,10 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
 
         report = service.scan(options={"scan_id": "scan-1", "scope": "attached_interfaces"})
 
-        self.assertEqual(scan_tcp.call_args.kwargs["approved_targets"], [("10.0.0.21", 502)])
+        self.assertEqual(scan_tcp.call_args.kwargs["approved_targets"], [("10.0.0.20", 502), ("10.0.0.21", 502)])
+        self.assertIn(("10.0.0.20", 502, 1), scan_tcp.call_args.kwargs["configured_units"])
         self.assertEqual(report["skipped_configured"][0]["interface"], "10.0.0.20:502")
+        self.assertEqual(report["skipped_configured"][0]["slave_id"], 1)
         self.assertEqual(report["status"], "complete")
         self.assertIn("completed_at", report)
 
