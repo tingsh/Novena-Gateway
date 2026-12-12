@@ -399,6 +399,34 @@ class SafeDiscoveryTargetTest(unittest.TestCase):
         self.assertTrue(all(device["protocol_verified"] for device in devices))
         self.assertIn(247, [call.kwargs["slave"] for call in client.read_holding_registers.call_args_list])
 
+    def test_tcp_sweep_finds_255_with_legacy_preferred_unit_list(self):
+        response = MagicMock()
+        response.exception_code = 2
+        response.registers = []
+        response.isError.return_value = True
+        client = MagicMock()
+        client.connect.return_value = True
+        client.read_holding_registers.side_effect = (
+            lambda _address, *, count, slave: response if slave == 255 else None
+        )
+        service = DiscoveryService(
+            gateway=MagicMock(_config={"connectors": []}),
+            publisher=MagicMock(),
+            serial_number="NF-LEGACY",
+            config={
+                "enabled": True,
+                "tcp_probe_attempts": 1,
+                "tcp_probe_slave_ids": [1],
+                "tcp_probe_registers": [0],
+            },
+        )
+
+        with patch.object(service, "_identify_device_tcp", return_value={"signature": "Modbus device"}):
+            devices = service._probe_tcp_target(lambda *_args, **_kwargs: client, "10.0.0.20", 502, 0.3)
+
+        self.assertEqual([device["slave_id"] for device in devices], [255])
+        self.assertTrue(devices[0]["protocol_verified"])
+
     def test_tcp_bridge_scan_uses_real_modbus_framing_for_five_units(self):
         class BridgeHandler(socketserver.BaseRequestHandler):
             def handle(self):

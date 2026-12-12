@@ -62,7 +62,9 @@ Modbus RTU probing. It also scans TCP port 502 across no more than the directly
 attached private `/24` window for each eligible physical IPv4 interface. Loopback,
 container/virtual, public, link-local, and cellular WAN interfaces are excluded, and
 a subnet smaller than `/24` is not expanded. A reachable Modbus TCP endpoint is probed
-for Unit IDs 1–247 and 255 using read-only requests. This includes TCP-to-RTU bridges:
+for Unit IDs 1–255 using read-only requests. Configured preferred IDs are tried first;
+the full sweep still includes 255 when an older Gateway config lists only Unit 1.
+This includes TCP-to-RTU bridges:
 several responding Unit IDs at one IP address and port are reported as separate
 candidates. The Gateway skips only already configured TCP Unit IDs, so a later scan
 can find another device behind the same bridge. Probes are time bounded; a timeout

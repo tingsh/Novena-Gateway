@@ -816,7 +816,7 @@ class DiscoveryService:
         }
         preferred = self._tcp_probe_slave_ids
         unit_ids = list(dict.fromkeys(preferred + (
-            [unit for unit in range(1, 248) if unit not in preferred]
+            [unit for unit in range(1, 256) if unit not in preferred]
             if self._tcp_probe_all_unit_ids else []
         )))
         found = []
